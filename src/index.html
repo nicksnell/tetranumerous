@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>Teranumerus</title>
+        <style>
+            :root {
+                --cell-size: 28px;
+                --cols: 10;
+                --rows: 20;
+            }
+            * {
+                box-sizing: border-box;
+            }
+            html,
+            body {
+                height: 100%;
+            }
+            body {
+                margin: 0;
+                font-family:
+                    system-ui,
+                    -apple-system,
+                    "Segoe UI",
+                    Roboto,
+                    Inter,
+                    Arial,
+                    sans-serif;
+                background: #fff;
+                color: #000;
+                display: grid;
+                place-items: center;
+            }
+            .wrap {
+                display: grid;
+                grid-template-columns: auto auto;
+                gap: 24px;
+                align-items: start;
+            }
+            .hud {
+                min-width: 180px;
+                padding-top: 8px;
+            }
+            .hud .label {
+                opacity: 0.85;
+                font-size: 12px;
+                letter-spacing: 0.06em;
+                text-transform: uppercase;
+            }
+            .hud .value {
+                font-size: 20px;
+                font-weight: 600;
+                margin: 4px 0 16px;
+            }
+
+            .grid {
+                position: relative;
+                width: calc(var(--cell-size) * var(--cols));
+                height: calc(var(--cell-size) * var(--rows));
+                border: 2px solid #000;
+                background: #fff;
+                display: grid;
+                grid-template-columns: repeat(var(--cols), 1fr);
+                grid-template-rows: repeat(var(--rows), 1fr);
+            }
+            .cell {
+                border: 1px solid #bbb;
+                background: #eee;
+                display: grid;
+                place-items: center;
+                font-weight: 700;
+                font-size: 14px;
+                user-select: none;
+            }
+            .cell.empty {
+                background: #fff;
+            }
+            .cell.ghost {
+                opacity: 0.25;
+            }
+
+            .overlay {
+                position: absolute;
+                inset: 0;
+                background: rgba(255, 255, 255, 0.96);
+                color: #000;
+                display: grid;
+                place-items: center;
+                text-align: center;
+                padding: 24px;
+                border: 2px solid #000;
+                z-index: 10;
+                opacity: 0;
+                pointer-events: none;
+                transition: opacity 0.22s ease;
+            }
+            .overlay.show {
+                opacity: 1;
+                pointer-events: auto;
+            }
+            .overlay-inner {
+                max-width: 90%;
+            }
+            .title {
+                font-size: 28px;
+                font-weight: 800;
+                letter-spacing: 0.06em;
+                margin-bottom: 10px;
+            }
+            .subtitle {
+                font-size: 12px;
+                letter-spacing: 0.08em;
+                text-transform: uppercase;
+                opacity: 0.7;
+                margin-bottom: 16px;
+            }
+            .flash {
+                animation: blink 1s steps(2, start) infinite;
+                font-weight: 700;
+            }
+            @keyframes blink {
+                to {
+                    visibility: hidden;
+                }
+            }
+
+            .flash-clear {
+                animation: flashBlue 0.22s steps(2, start) 3;
+            }
+            @keyframes flashBlue {
+                50% {
+                    color: #06c;
+                    background: #e8f2ff;
+                    border-color: #06c;
+                }
+            }
+        </style>
+    </head>
+    <body>
+        <div class="wrap">
+            <div class="grid" id="grid"></div>
+            <aside class="hud">
+                <div class="label">Score</div>
+                <div class="value" id="score">0</div>
+                <div class="label">Level</div>
+                <div class="value" id="level">1</div>
+                <div class="controls">
+                    <div><strong>Controls</strong></div>
+                    <div>Enter: Start</div>
+                    <div>Space: Rotate</div>
+                    <div>← Move Left</div>
+                    <div>→ Move Right</div>
+                    <div>↓ Hard Drop</div>
+                </div>
+            </aside>
+        </div>
+
+        <script>
+            // --- Config ---
+            const COLS = 10,
+                ROWS = 20;
+            const BASE_TICK = 800,
+                TICK_FLOOR = 120,
+                SPEED_DECAY = 70; // ms
+            const BASE_POINTS = 10;
+            const SHAPES = [
+                { name: "mono", cells: [[0, 0]] },
+                {
+                    name: "domino",
+                    cells: [
+                        [0, 0],
+                        [0, 1],
+                    ],
+                },
+                {
+                    name: "L3",
+                    cells: [
+                        [0, 0],
+                        [0, 1],
+                        [1, 1],
+                    ],
+                },
+                {
+                    name: "line4",
+                    cells: [
+                        [0, 0],
+                        [0, 1],
+                        [0, 2],
+                        [0, 3],
+                    ],
+                },
+                {
+                    name: "square",
+                    cells: [
+                        [0, 0],
+                        [1, 0],
+                        [0, 1],
+                        [1, 1],
+                    ],
+                },
+            ];
+
+            // --- State ---
+            let grid = createMatrix(COLS, ROWS, null);
+            let piece = null; // {x,y,rot,shapeIdx,blocks:[{dx,dy,n}]}
+            let falling = false,
+                timer = null,
+                level = 1,
+                score = 0,
+                placedCount = 0,
+                gameOver = false;
+            let cover = null,
+                flashingCells = null,
+                downHeldLock = false;
+
+            // --- DOM ---
+            const gridEl = document.getElementById("grid");
+            const scoreEl = document.getElementById("score");
+            const levelEl = document.getElementById("level");
+
+            const cells = [];
+            for (let y = 0; y < ROWS; y++)
+                for (let x = 0; x < COLS; x++) {
+                    const c = document.createElement("div");
+                    c.className = "cell empty";
+                    gridEl.appendChild(c);
+                    cells.push(c);
+                }
+
+            showOverlay(
+                "<div class='title'>Teranumerus</div><div class='subtitle'>A minimal number-matching falling blocks game</div><div class='flash'>Press Enter to start</div><div class='footer-hint'>Form groups of <strong>four identical numbers</strong> in a row or column.<br/>Combos double: 10, 20, 40, 80…</div>",
+            );
+            render();
+
+            // --- Input ---
+            window.addEventListener("keydown", (e) => {
+                if (e.code === "Enter") {
+                    e.preventDefault();
+                    if (gameOver) {
+                        resetGame();
+                        startGame();
+                    } else if (!falling) {
+                        startGame();
+                    }
+                    return;
+                }
+                if (!falling || !piece) return;
+
+                if (e.code === "ArrowLeft") {
+                    e.preventDefault();
+                    if (!collides(piece, piece.x - 1, piece.y, piece.rot)) {
+                        piece.x--;
+                        render();
+                    }
+                }
+                if (e.code === "ArrowRight") {
+                    e.preventDefault();
+                    if (!collides(piece, piece.x + 1, piece.y, piece.rot)) {
+                        piece.x++;
+                        render();
+                    }
+                }
+                if (e.code === "ArrowDown") {
+                    e.preventDefault();
+                    if (downHeldLock) return;
+                    downHeldLock = true;
+                    hardDrop();
+                }
+                if (e.code === "Space") {
+                    e.preventDefault();
+                    tryRotate(1);
+                }
+            });
+            window.addEventListener("keyup", (e) => {
+                if (e.code === "ArrowDown") downHeldLock = false;
+            });
+
+            // --- Loop ---
+            function startGame() {
+                hideOverlay();
+                if (timer) clearInterval(timer);
+                falling = true;
+                gameOver = false;
+                spawnPiece();
+                tickStart();
+            }
+            function resetGame() {
+                grid = createMatrix(COLS, ROWS, null);
+                piece = null;
+                falling = false;
+                gameOver = false;
+                score = 0;
+                scoreEl.textContent = score;
+                level = 1;
+                levelEl.textContent = level;
+                placedCount = 0;
+                downHeldLock = false;
+                flashingCells = null;
+                render();
+                showOverlay(
+                    "<div class='title'>Teranumerus</div><div class='subtitle'>Game Over</div><div class='flash'>Press Enter to start</div>",
+                );
+            }
+            function endGame() {
+                falling = false;
+                gameOver = true;
+                piece = null;
+                if (timer) clearInterval(timer);
+                showOverlay(
+                    "<div class='title'>Game Over</div><div class='flash'>Press Enter to start</div>",
+                );
+            }
+
+            function tickStart() {
+                const speed = Math.max(
+                    BASE_TICK - (level - 1) * SPEED_DECAY,
+                    TICK_FLOOR,
+                );
+                if (timer) clearInterval(timer);
+                timer = setInterval(tick, speed);
+            }
+            function tick() {
+                if (!piece) return;
+                if (!moveDown()) {
+                    lockPiece();
+                    resolveAndSpawn();
+                }
+                render();
+            }
+
+            // --- Piece ops ---
+            function hardDrop() {
+                if (!piece) return;
+                while (moveDown()) {}
+                lockPiece();
+                resolveAndSpawn();
+                render();
+            }
+            function moveDown() {
+                if (!collides(piece, piece.x, piece.y + 1, piece.rot)) {
+                    piece.y++;
+                    return true;
+                }
+                return false;
+            }
+            function tryRotate(dir) {
+                const newRot = (piece.rot + (dir > 0 ? 1 : 3)) % 4;
+                const kicks = [0, -1, 1, -2, 2];
+                for (const k of kicks) {
+                    if (!collides(piece, piece.x + k, piece.y, newRot)) {
+                        piece.rot = newRot;
+                        piece.x += k;
+                        render();
+                        return;
+                    }
+                }
+            }
+            function spawnPiece() {
+                const shapeIdx = Math.floor(Math.random() * SHAPES.length);
+                const shape = SHAPES[shapeIdx];
+                const blocks = shape.cells.map(([dx, dy]) => ({
+                    dx,
+                    dy,
+                    n: 1 + Math.floor(Math.random() * 4),
+                }));
+                const spawnX = Math.floor(COLS / 2) - 1,
+                    spawnY = -2;
+                piece = { x: spawnX, y: spawnY, rot: 0, shapeIdx, blocks };
+                if (collides(piece, piece.x, piece.y, piece.rot)) {
+                    endGame();
+                }
+            }
+            function lockPiece() {
+                for (const { dx, dy, n } of getRotatedBlocks(piece)) {
+                    const x = piece.x + dx,
+                        y = piece.y + dy;
+                    if (y >= 0 && y < ROWS && x >= 0 && x < COLS) {
+                        grid[y][x] = { n };
+                    } else {
+                        endGame();
+                        return;
+                    }
+                }
+                piece = null;
+                placedCount++;
+                if (placedCount % 10 === 0) {
+                    level++;
+                    levelEl.textContent = level;
+                    tickStart();
+                }
+            }
+
+            async function resolveAndSpawn() {
+                let combo = 0;
+                while (true) {
+                    const groups = findGroupsToClear();
+                    if (groups.size === 0) break;
+                    combo++;
+                    flashingCells = new Set(groups);
+                    render();
+                    await sleep(240);
+                    flashingCells = null;
+                    const stepPoints =
+                        BASE_POINTS * (1 << (combo - 1)) * groups.size;
+                    score += stepPoints;
+                    scoreEl.textContent = score;
+                    for (const key of groups) {
+                        const [x, y] = key.split(",").map(Number);
+                        grid[y][x] = null;
+                    }
+                    applyGravity();
+                    render();
+                    await sleep(60);
+                }
+                if (!gameOver) spawnPiece();
+            }
+
+            // --- Collision/rotation ---
+            function collides(p, x, y, rot) {
+                for (const { dx, dy } of getRotatedBlocks({ ...p, rot })) {
+                    const gx = x + dx,
+                        gy = y + dy;
+                    if (gx < 0 || gx >= COLS) return true;
+                    if (gy >= ROWS) return true;
+                    if (gy >= 0 && grid[gy][gx]) return true;
+                }
+                return false;
+            }
+            function getRotatedBlocks(p) {
+                const shape = SHAPES[p.shapeIdx];
+                return shape.cells.map(([dx, dy], i) => {
+                    let x = dx,
+                        y = dy;
+                    for (let r = 0; r < p.rot; r++) {
+                        const nx = y,
+                            ny = -x;
+                        x = nx;
+                        y = ny;
+                    }
+                    const n = p.blocks[i]?.n ?? 1;
+                    return { dx: x, dy: y, n };
+                });
+            }
+
+            // --- Matching & gravity ---
+            function findGroupsToClear() {
+                const toClear = new Set();
+                // Horizontal
+                for (let y = 0; y < ROWS; y++) {
+                    let runStart = 0;
+                    while (runStart < COLS) {
+                        while (runStart < COLS && !grid[y][runStart])
+                            runStart++;
+                        if (runStart >= COLS) break;
+                        const n = grid[y][runStart].n;
+                        let x = runStart + 1;
+                        while (x < COLS && grid[y][x] && grid[y][x].n === n)
+                            x++;
+                        const len = x - runStart;
+                        if (len >= 4) {
+                            for (let k = runStart; k < x; k++)
+                                toClear.add(`${k},${y}`);
+                        }
+                        runStart = x; // continue at first non-matching
+                    }
+                }
+                // Vertical
+                for (let x = 0; x < COLS; x++) {
+                    let runStart = 0;
+                    while (runStart < ROWS) {
+                        while (runStart < ROWS && !grid[runStart][x])
+                            runStart++;
+                        if (runStart >= ROWS) break;
+                        const n = grid[runStart][x].n;
+                        let y = runStart + 1;
+                        while (y < ROWS && grid[y][x] && grid[y][x].n === n)
+                            y++;
+                        const len = y - runStart;
+                        if (len >= 4) {
+                            for (let k = runStart; k < y; k++)
+                                toClear.add(`${x},${k}`);
+                        }
+                        runStart = y;
+                    }
+                }
+                return toClear;
+            }
+
+            function applyGravity() {
+                for (let x = 0; x < COLS; x++) {
+                    let write = ROWS - 1;
+                    for (let y = ROWS - 1; y >= 0; y--) {
+                        if (grid[y][x]) {
+                            if (y !== write) {
+                                grid[write][x] = grid[y][x];
+                                grid[y][x] = null;
+                            }
+                            write--;
+                        }
+                    }
+                    for (let y = write; y >= 0; y--) grid[y][x] = null;
+                }
+            }
+
+            // --- Render ---
+            function render() {
+                for (let y = 0; y < ROWS; y++) {
+                    for (let x = 0; x < COLS; x++) {
+                        const idx = y * COLS + x,
+                            el = cells[idx],
+                            cell = grid[y][x];
+                        el.className = cell ? "cell" : "cell empty";
+                        el.textContent = cell ? cell.n : "";
+                        if (flashingCells && flashingCells.has(`${x},${y}`))
+                            el.classList.add("flash-clear");
+                    }
+                }
+                if (piece) {
+                    const ghost = { ...piece };
+                    while (!collides(ghost, ghost.x, ghost.y + 1, ghost.rot))
+                        ghost.y++;
+                    for (const { dx, dy, n } of getRotatedBlocks(ghost)) {
+                        const gx = ghost.x + dx,
+                            gy = ghost.y + dy;
+                        if (gy >= 0 && gy < ROWS && gx >= 0 && gx < COLS) {
+                            const idx = gy * COLS + gx,
+                                el = cells[idx];
+                            if (!grid[gy][gx]) {
+                                el.classList.add("ghost");
+                                el.textContent = n;
+                            }
+                        }
+                    }
+                    for (const { dx, dy, n } of getRotatedBlocks(piece)) {
+                        const x = piece.x + dx,
+                            y = piece.y + dy;
+                        if (y >= 0 && y < ROWS && x >= 0 && x < COLS) {
+                            const idx = y * COLS + x,
+                                el = cells[idx];
+                            el.className = "cell";
+                            el.textContent = n;
+                        }
+                    }
+                }
+            }
+
+            // --- Overlay ---
+            function showOverlay(html) {
+                if (!cover) {
+                    cover = document.createElement("div");
+                    cover.className = "overlay";
+                    const inner = document.createElement("div");
+                    inner.className = "overlay-inner";
+                    cover.appendChild(inner);
+                    gridEl.appendChild(cover);
+                }
+                cover.querySelector(".overlay-inner").innerHTML = html;
+                cover.classList.add("show");
+            }
+            function hideOverlay() {
+                if (cover) cover.classList.remove("show");
+            }
+
+            // --- Utils ---
+            function createMatrix(w, h, fill = null) {
+                return Array.from({ length: h }, () =>
+                    Array.from({ length: w }, () => fill),
+                );
+            }
+            function sleep(ms) {
+                return new Promise((r) => setTimeout(r, ms));
+            }
+        </script>
+    </body>
+</html>
